@@ -10,10 +10,12 @@ from web3.exceptions import TransactionNotFound
 
 from django_ethereum_events.chainevents import AbstractEventReceiver
 from django_ethereum_events.event_listener import EventListener
-from django_ethereum_events.models import Daemon, FailedEventLog, MonitoredEvent
+from django_ethereum_events.exceptions import UnknownBlock
+from django_ethereum_events.models import CACHE_UPDATE_KEY, Daemon, FailedEventLog, MonitoredEvent
 from django_ethereum_events.tasks import event_listener
 from django_ethereum_events.tests.contracts.bank import BANK_ABI_RAW, BANK_BYTECODE
 from django_ethereum_events.tests.contracts.claim import CLAIM_ABI_RAW, CLAIM_BYTECODE
+from django_ethereum_events.utils import to_0x_hex
 
 # Keeps track of fired events
 claim_events = []
@@ -626,3 +628,514 @@ class EventListenerTestCase(TestCase):
         self.assertEqual(bank_deposit_events[0].args.amount, deposit_value)
         listener.daemon.refresh_from_db()
         self.assertEqual(listener.daemon.block_number, target_block)
+
+    def test_blocks_mode_end_to_end_multiple_contracts_and_events(self):
+        """Test ETHEREUM_LOGS_MODE='blocks' fallback mode end-to-end."""
+        deposit_value = to_wei(1, "ether")
+        self._create_deposit_event()
+        self._create_withdraw_event()
+        self._create_claim_event()
+
+        listener = EventListener(rpc_provider=self.provider)
+        self.bank_contract.functions.deposit().transact(
+            {"from": self.web3.eth.accounts[0], "value": deposit_value}
+        )
+        self.bank_contract.functions.withdraw(deposit_value).transact(
+            {"from": self.web3.eth.accounts[0]}
+        )
+        self.claim_contract.functions.setClaim(
+            to_bytes(text="hello").ljust(32, b"\x00"),
+            to_bytes(text="world").ljust(32, b"\x00"),
+        ).transact({"from": self.web3.eth.accounts[0]})
+
+        with (
+            override_settings(ETHEREUM_LOGS_MODE="blocks"),
+            patch.object(listener.web3.eth, "get_logs") as mock_get_logs,
+        ):
+            listener.execute()
+
+        mock_get_logs.assert_not_called()
+        self.assertEqual(len(bank_deposit_events), 1)
+        self.assertEqual(len(bank_withdraw_events), 1)
+        self.assertEqual(len(claim_events), 1)
+        self.assertEqual(listener.daemon.block_number, self.web3.eth.block_number)
+
+    def test_invalid_logs_mode_raises_value_error(self):
+        listener = EventListener(rpc_provider=self.provider)
+        with (
+            override_settings(ETHEREUM_LOGS_MODE="invalid_mode"),
+            self.assertRaises(ValueError),
+        ):
+            listener.execute()
+
+    def test_batch_size_pagination_exact_boundaries_get_logs_and_blocks(self):
+        """Batch size N scans [start, start + N - 1] = N blocks, never N + 1."""
+        for mode in ("get_logs", "blocks"):
+            with self.subTest(mode=mode):
+                self.eth_tester.revert_to_snapshot(self.clean_state_snapshot)
+                Daemon.objects.all().delete()
+                MonitoredEvent.objects.all().delete()
+                bank_deposit_events.clear()
+                cache.clear()
+
+                deposit_value = to_wei(1, "ether")
+                self._create_deposit_event()
+                listener = EventListener(rpc_provider=self.provider)
+                # Catch up past deployment blocks
+                listener.execute()
+                base_block = listener.daemon.block_number
+
+                # Emit 7 deposits across 7 consecutive blocks
+                for i in range(1, 8):
+                    self.bank_contract.functions.deposit().transact(
+                        {"from": self.web3.eth.accounts[0], "value": i * deposit_value}
+                    )
+
+                with override_settings(ETHEREUM_LOGS_MODE=mode, ETHEREUM_LOGS_BATCH_SIZE=3):
+                    # Batch 1: [base+1, base+3] -> exactly 3 blocks
+                    self.assertEqual(
+                        listener.get_pending_blocks(),
+                        [base_block + 1, base_block + 2, base_block + 3],
+                    )
+                    with patch.object(
+                        listener.web3.eth, "get_logs", wraps=listener.web3.eth.get_logs
+                    ) as spy_get_logs:
+                        listener.execute()
+                        if mode == "get_logs":
+                            spy_get_logs.assert_called_once()
+                            filter_params = spy_get_logs.call_args.args[0]
+                            self.assertEqual(filter_params["fromBlock"], base_block + 1)
+                            self.assertEqual(filter_params["toBlock"], base_block + 3)
+
+                    self.assertEqual(listener.daemon.block_number, base_block + 3)
+                    self.assertEqual(len(bank_deposit_events), 3)
+
+                    # Batch 2: [base+4, base+6] -> exactly 3 blocks
+                    self.assertEqual(
+                        listener.get_pending_blocks(),
+                        [base_block + 4, base_block + 5, base_block + 6],
+                    )
+                    listener.execute()
+                    self.assertEqual(listener.daemon.block_number, base_block + 6)
+                    self.assertEqual(len(bank_deposit_events), 6)
+
+                    # Batch 3: [base+7] -> remaining 1 block
+                    self.assertEqual(listener.get_pending_blocks(), [base_block + 7])
+                    listener.execute()
+                    self.assertEqual(listener.daemon.block_number, base_block + 7)
+                    self.assertEqual(len(bank_deposit_events), 7)
+
+                    # No duplicates or missing events
+                    amounts = [e.args.amount for e in bank_deposit_events]
+                    self.assertEqual(amounts, [i * deposit_value for i in range(1, 8)])
+
+                    # Caught up: no-op execute
+                    self.assertEqual(listener.get_pending_blocks(), [])
+                    listener.execute()
+                    self.assertEqual(len(bank_deposit_events), 7)
+
+    def test_invalid_batch_size_raises_value_error(self):
+        listener = EventListener(rpc_provider=self.provider)
+        for bad_size in (0, -5):
+            with (
+                self.subTest(batch_size=bad_size),
+                override_settings(ETHEREUM_LOGS_BATCH_SIZE=bad_size),
+                self.assertRaises(ValueError),
+            ):
+                listener.get_pending_blocks()
+
+    def test_stay_behind_blocks_head_lag(self):
+        """Listener stays behind tip by configured blocks and advances once mined."""
+        deposit_value = to_wei(1, "ether")
+        self._create_deposit_event()
+        listener = EventListener(rpc_provider=self.provider)
+        listener.execute()
+
+        # Emit deposit in block B
+        self.bank_contract.functions.deposit().transact(
+            {"from": self.web3.eth.accounts[0], "value": deposit_value}
+        )
+        deposit_block = self.web3.eth.block_number
+
+        with override_settings(ETHEREUM_LOGS_STAY_BEHIND_BLOCKS=2):
+            # Tip is B, target head is B - 2 -> deposit in block B not processed yet
+            listener.execute()
+            self.assertEqual(len(bank_deposit_events), 0)
+            self.assertEqual(listener.daemon.block_number, deposit_block - 1)
+
+            # Mine 1 block (tip is B + 1, target head is B - 1) -> still not processed
+            self.eth_tester.mine_blocks(num_blocks=1)
+            listener.execute()
+            self.assertEqual(len(bank_deposit_events), 0)
+            self.assertEqual(listener.daemon.block_number, deposit_block - 1)
+
+            # Mine 1 more block (tip is B + 2, target head is B) -> now processed
+            self.eth_tester.mine_blocks(num_blocks=1)
+            listener.execute()
+            self.assertEqual(len(bank_deposit_events), 1)
+            self.assertEqual(listener.daemon.block_number, deposit_block)
+
+    def test_stay_behind_blocks_clamps_to_zero_and_rejects_negative(self):
+        listener = EventListener(rpc_provider=self.provider)
+
+        with override_settings(ETHEREUM_LOGS_STAY_BEHIND_BLOCKS=9999):
+            self.assertEqual(listener.get_pending_blocks(), [])
+
+        with (
+            override_settings(ETHEREUM_LOGS_STAY_BEHIND_BLOCKS=-1),
+            self.assertRaises(ValueError),
+        ):
+            listener.get_pending_blocks()
+
+    def test_finality_tag_supported_and_invalid_values(self):
+        """ETHEREUM_LOGS_FINALITY_TAG queries web3.eth.get_block(tag) and rejects bad tags."""
+        listener = EventListener(rpc_provider=self.provider)
+
+        for tag in ("finalized", "safe", "latest"):
+            with (
+                self.subTest(tag=tag),
+                override_settings(ETHEREUM_LOGS_FINALITY_TAG=tag),
+                patch.object(
+                    listener.web3.eth, "get_block", return_value={"number": 5}
+                ) as mock_get_block,
+            ):
+                self.assertEqual(listener.get_pending_blocks(), [1, 2, 3, 4, 5])
+                mock_get_block.assert_called_once_with(tag)
+
+        # Combined with stay_behind_blocks
+        with (
+            override_settings(
+                ETHEREUM_LOGS_FINALITY_TAG="finalized", ETHEREUM_LOGS_STAY_BEHIND_BLOCKS=2
+            ),
+            patch.object(listener.web3.eth, "get_block", return_value={"number": 5}),
+        ):
+            self.assertEqual(listener.get_pending_blocks(), [1, 2, 3])
+
+        for bad_tag in ("pending", "earliest", "bogus"):
+            with (
+                self.subTest(bad_tag=bad_tag),
+                override_settings(ETHEREUM_LOGS_FINALITY_TAG=bad_tag),
+                self.assertRaises(ValueError),
+            ):
+                listener.get_pending_blocks()
+
+    def test_logs_with_removed_flag_ignored_in_get_logs_and_blocks_modes(self):
+        """Defensive filtering ignores input logs marked removed=True (not chain reorg handling)."""
+        deposit_value = to_wei(1, "ether")
+        self._create_deposit_event()
+        listener = EventListener(rpc_provider=self.provider)
+        listener.execute()
+
+        tx_hash = self.bank_contract.functions.deposit().transact(
+            {"from": self.web3.eth.accounts[0], "value": deposit_value}
+        )
+        receipt = self.web3.eth.wait_for_transaction_receipt(tx_hash)
+        real_log = receipt["logs"][0]
+        removed_log = dict(real_log)
+        removed_log["removed"] = True
+
+        # get_logs mode: a removed=True log alone delivers 0 events
+        with (
+            override_settings(ETHEREUM_LOGS_MODE="get_logs"),
+            patch.object(listener.web3.eth, "get_logs", return_value=[removed_log]),
+        ):
+            listener.execute()
+        self.assertEqual(len(bank_deposit_events), 0)
+        self.assertEqual(listener.daemon.block_number, receipt["blockNumber"])
+
+        # get_logs mode: removed=True entry alongside a non-removed log delivers only the real log
+        listener.update_block_number(receipt["blockNumber"] - 1)
+        with (
+            override_settings(ETHEREUM_LOGS_MODE="get_logs"),
+            patch.object(listener.web3.eth, "get_logs", return_value=[removed_log, real_log]),
+        ):
+            listener.execute()
+        self.assertEqual(len(bank_deposit_events), 1)
+
+        # blocks mode: a removed=True log alone delivers 0 events
+        bank_deposit_events.clear()
+        listener.update_block_number(receipt["blockNumber"] - 1)
+        fake_receipt = dict(receipt)
+        fake_receipt["logs"] = [removed_log]
+        with (
+            override_settings(ETHEREUM_LOGS_MODE="blocks"),
+            patch.object(listener.web3.eth, "get_transaction_receipt", return_value=fake_receipt),
+        ):
+            listener.execute()
+        self.assertEqual(len(bank_deposit_events), 0)
+        self.assertEqual(listener.daemon.block_number, receipt["blockNumber"])
+
+        # blocks mode: removed=True entry alongside a non-removed log delivers only the real log
+        listener.update_block_number(receipt["blockNumber"] - 1)
+        fake_receipt["logs"] = [removed_log, real_log]
+        with (
+            override_settings(ETHEREUM_LOGS_MODE="blocks"),
+            patch.object(listener.web3.eth, "get_transaction_receipt", return_value=fake_receipt),
+        ):
+            listener.execute()
+        self.assertEqual(len(bank_deposit_events), 1)
+
+    def test_anonymous_events_without_topics_skipped_in_both_modes(self):
+        """Anonymous logs (topics=[]) are skipped without IndexError in get_logs and blocks."""
+        deposit_value = to_wei(1, "ether")
+        self._create_deposit_event()
+        listener = EventListener(rpc_provider=self.provider)
+        listener.execute()
+
+        tx_hash = self.bank_contract.functions.deposit().transact(
+            {"from": self.web3.eth.accounts[0], "value": deposit_value}
+        )
+        receipt = self.web3.eth.wait_for_transaction_receipt(tx_hash)
+        real_log = receipt["logs"][0]
+        anon_log = dict(real_log)
+        anon_log["topics"] = []
+
+        # get_logs mode
+        with (
+            override_settings(ETHEREUM_LOGS_MODE="get_logs"),
+            patch.object(listener.web3.eth, "get_logs", return_value=[anon_log, real_log]),
+        ):
+            listener.execute()
+        self.assertEqual(len(bank_deposit_events), 1)
+
+        # blocks mode
+        bank_deposit_events.clear()
+        listener.update_block_number(receipt["blockNumber"] - 1)
+        fake_receipt = dict(receipt)
+        fake_receipt["logs"] = [anon_log, real_log]
+        with (
+            override_settings(ETHEREUM_LOGS_MODE="blocks"),
+            patch.object(listener.web3.eth, "get_transaction_receipt", return_value=fake_receipt),
+        ):
+            listener.execute()
+        self.assertEqual(len(bank_deposit_events), 1)
+
+    def test_empty_monitored_events_still_advances_block_number_in_both_modes(self):
+        for mode in ("get_logs", "blocks"):
+            with self.subTest(mode=mode):
+                self.eth_tester.revert_to_snapshot(self.clean_state_snapshot)
+                Daemon.objects.all().delete()
+                MonitoredEvent.objects.all().delete()
+                cache.clear()
+
+                self.eth_tester.mine_blocks(num_blocks=3)
+                head = self.web3.eth.block_number
+
+                listener = EventListener(rpc_provider=self.provider)
+                with override_settings(ETHEREUM_LOGS_MODE=mode):
+                    listener.execute()
+
+                self.assertEqual(listener.daemon.block_number, head)
+
+    def test_cache_invalidation_post_save_post_delete_and_no_backfill_loop_both_modes(self):
+        """post_save & post_delete signals refresh decoder in both modes without backfill loops."""
+        deposit_value = to_wei(1, "ether")
+
+        for mode in ("get_logs", "blocks"):
+            with self.subTest(mode=mode):
+                self.eth_tester.revert_to_snapshot(self.clean_state_snapshot)
+                Daemon.objects.all().delete()
+                MonitoredEvent.objects.all().delete()
+                bank_deposit_events.clear()
+                bank_withdraw_events.clear()
+                cache.clear()
+
+                listener = EventListener(rpc_provider=self.provider)
+                with override_settings(ETHEREUM_LOGS_MODE=mode):
+                    listener.execute()
+                    base_block = listener.daemon.block_number
+
+                    # 1. post_save (create) triggers cache invalidation
+                    event = self._create_deposit_event()
+                    self.assertTrue(cache.get(CACHE_UPDATE_KEY))
+
+                    self.bank_contract.functions.deposit().transact(
+                        {"from": self.web3.eth.accounts[0], "value": deposit_value}
+                    )
+                    with patch.object(
+                        listener.decoder,
+                        "refresh_state",
+                        wraps=listener.decoder.refresh_state,
+                    ) as spy_refresh:
+                        listener.execute()
+                        self.assertEqual(spy_refresh.call_count, 1)
+
+                    event.refresh_from_db()
+                    self.assertEqual(event.monitored_from, base_block + 1)
+                    self.assertEqual(len(bank_deposit_events), 1)
+                    # monitored_from backfill must NOT re-set CACHE_UPDATE_KEY
+                    self.assertFalse(cache.get(CACHE_UPDATE_KEY))
+
+                    # 2. Subsequent execute with new blocks must NOT trigger refresh_state again
+                    self.bank_contract.functions.deposit().transact(
+                        {"from": self.web3.eth.accounts[0], "value": deposit_value}
+                    )
+                    with patch.object(
+                        listener.decoder,
+                        "refresh_state",
+                        wraps=listener.decoder.refresh_state,
+                    ) as spy_refresh:
+                        listener.execute()
+                        spy_refresh.assert_not_called()
+                    self.assertEqual(len(bank_deposit_events), 2)
+
+                    # 3. post_save (update) switches receiver
+                    event.event_receiver = (
+                        "django_ethereum_events.tests.test_event_listener.BankWithdrawEventReceiver"
+                    )
+                    event.save()
+                    self.assertTrue(cache.get(CACHE_UPDATE_KEY))
+
+                    self.bank_contract.functions.deposit().transact(
+                        {"from": self.web3.eth.accounts[0], "value": deposit_value}
+                    )
+                    listener.execute()
+                    self.assertEqual(len(bank_deposit_events), 2)
+                    self.assertEqual(len(bank_withdraw_events), 1)
+
+                    # 4. post_delete removes event from decoder
+                    event.delete()
+                    self.assertTrue(cache.get(CACHE_UPDATE_KEY))
+
+                    self.bank_contract.functions.deposit().transact(
+                        {"from": self.web3.eth.accounts[0], "value": deposit_value}
+                    )
+                    listener.execute()
+                    self.assertEqual(len(bank_deposit_events), 2)
+                    self.assertEqual(len(bank_withdraw_events), 1)
+                    self.assertFalse(cache.get(CACHE_UPDATE_KEY))
+
+    def test_get_block_logs_raises_unknown_block_for_missing_or_hashless_block(self):
+        """get_block_logs raises UnknownBlock when get_block returns None or a hashless block."""
+        listener = EventListener(rpc_provider=self.provider)
+
+        with (
+            patch.object(listener.web3.eth, "get_block", return_value=None),
+            self.assertRaises(UnknownBlock),
+        ):
+            listener.get_block_logs(999)
+
+        with (
+            patch.object(listener.web3.eth, "get_block", return_value={"transactions": []}),
+            self.assertRaises(UnknownBlock),
+        ):
+            listener.get_block_logs(999)
+
+    def test_failed_event_log_serializes_bytes_and_hexbytes_args(self):
+        """FailedEventLog stores 66-char 0x hashes and JSON-encoded bytes/HexBytes args."""
+        self._create_claim_event(
+            event_receiver=(
+                "django_ethereum_events.tests.test_event_listener.ErroneousBankDepositEventReceiver"
+            )
+        )
+        key_bytes = to_bytes(text="hello").ljust(32, b"\x00")
+        value_bytes = to_bytes(text="world").ljust(32, b"\x00")
+
+        self.claim_contract.functions.setClaim(key_bytes, value_bytes).transact(
+            {"from": self.web3.eth.accounts[0]}
+        )
+
+        listener = EventListener(rpc_provider=self.provider)
+        listener.execute()
+
+        self.assertEqual(FailedEventLog.objects.count(), 1)
+        failed = FailedEventLog.objects.first()
+        self.assertEqual(failed.event, "ClaimSet")
+        self.assertTrue(failed.transaction_hash.startswith("0x"))
+        self.assertEqual(len(failed.transaction_hash), 66)
+        self.assertTrue(failed.block_hash.startswith("0x"))
+        self.assertEqual(len(failed.block_hash), 66)
+        self.assertEqual(failed.address, Web3.to_checksum_address(self.claim_address))
+
+        stored_args = json.loads(failed.args)
+        self.assertEqual(stored_args["key"], to_0x_hex(key_bytes))
+        self.assertEqual(stored_args["value"], to_0x_hex(value_bytes))
+        self.assertEqual(
+            Web3.to_checksum_address(stored_args["owner"]),
+            Web3.to_checksum_address(self.web3.eth.accounts[0]),
+        )
+
+    def test_get_logs_mode_sorts_logs_by_block_number_and_log_index(self):
+        """Batched logs sort by (blockNumber, logIndex), group per block, and checkpoint once."""
+        self._create_deposit_event()
+        self._create_withdraw_event()
+        listener = EventListener(rpc_provider=self.provider)
+        listener.execute()
+
+        deposit_value = to_wei(2, "ether")
+        tx1 = self.bank_contract.functions.deposit().transact(
+            {"from": self.web3.eth.accounts[0], "value": deposit_value}
+        )
+        tx2 = self.bank_contract.functions.withdraw(to_wei(1, "ether")).transact(
+            {"from": self.web3.eth.accounts[0]}
+        )
+        tx3 = self.bank_contract.functions.deposit().transact(
+            {"from": self.web3.eth.accounts[0], "value": to_wei(3, "ether")}
+        )
+        r1 = self.web3.eth.wait_for_transaction_receipt(tx1)
+        r2 = self.web3.eth.wait_for_transaction_receipt(tx2)
+        r3 = self.web3.eth.wait_for_transaction_receipt(tx3)
+
+        block_first = r1["blockNumber"]
+        block_last = r3["blockNumber"]
+
+        log_b1_idx0 = dict(r1["logs"][0])
+        log_b1_idx0["blockNumber"] = block_first
+        log_b1_idx0["logIndex"] = 0
+
+        log_b1_idx2 = dict(r2["logs"][0])
+        log_b1_idx2["blockNumber"] = block_first
+        log_b1_idx2["logIndex"] = 2
+
+        log_b3_idx0 = dict(r3["logs"][0])
+        log_b3_idx0["blockNumber"] = block_last
+        log_b3_idx0["logIndex"] = 0
+
+        saved_batches = []
+        checkpoints = []
+        original_save_events = listener.save_events
+        original_update_block_number = listener.update_block_number
+
+        def record_save(decoded_logs):
+            saved_batches.append(
+                [(log["blockNumber"], log["logIndex"], log["event"]) for _, log in decoded_logs]
+            )
+            return original_save_events(decoded_logs)
+
+        def record_checkpoint(block_number):
+            checkpoints.append(block_number)
+            return original_update_block_number(block_number)
+
+        # Return later block first AND same-block logs with reversed logIndex (2 before 0)
+        with (
+            patch.object(
+                listener.web3.eth,
+                "get_logs",
+                return_value=[log_b3_idx0, log_b1_idx2, log_b1_idx0],
+            ) as mock_get_logs,
+            patch.object(listener, "save_events", side_effect=record_save),
+            patch.object(listener, "update_block_number", side_effect=record_checkpoint),
+        ):
+            listener.execute()
+
+        mock_get_logs.assert_called_once()
+        self.assertEqual(
+            saved_batches,
+            [
+                [
+                    (block_first, 0, "LogDeposit"),
+                    (block_first, 2, "LogWithdraw"),
+                ],
+                [
+                    (block_last, 0, "LogDeposit"),
+                ],
+            ],
+        )
+        self.assertEqual(checkpoints, [block_first, block_last])
+        self.assertEqual(
+            [e.args.amount for e in bank_deposit_events],
+            [deposit_value, to_wei(3, "ether")],
+        )
+        self.assertEqual([e.args.amount for e in bank_withdraw_events], [to_wei(1, "ether")])
+        listener.daemon.refresh_from_db()
+        self.assertEqual(listener.daemon.block_number, block_last)
