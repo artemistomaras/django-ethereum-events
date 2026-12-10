@@ -1,0 +1,48 @@
+{
+  "contractName": "Echo",
+  "abi": [
+    {
+      "anonymous": false,
+      "inputs": [
+        {
+          "indexed": false,
+          "internalType": "string",
+          "name": "message",
+          "type": "string"
+        },
+        {
+          "indexed": true,
+          "internalType": "address",
+          "name": "sender",
+          "type": "address"
+        },
+        {
+          "indexed": false,
+          "internalType": "uint256",
+          "name": "timestamp",
+          "type": "uint256"
+        }
+      ],
+      "name": "LogEcho",
+      "type": "event"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "string",
+          "name": "message",
+          "type": "string"
+        }
+      ],
+      "name": "echo",
+      "outputs": [],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    }
+  ],
+  "bytecode": "0x6080604052348015600e575f5ffd5b506101668061001c5f395ff3fe608060405234801561000f575f5ffd5b5060043610610029575f3560e01c8063f15da7291461002d575b5f5ffd5b61004061003b36600461008b565b610042565b005b336001600160a01b03167f81871f313060cbc15312ed9b5387d0f45ffbbfb90055d1c5d4c30187b4a3917383834260405161007f939291906100f9565b60405180910390a25050565b5f5f6020838503121561009c575f5ffd5b823567ffffffffffffffff8111156100b2575f5ffd5b8301601f810185136100c2575f5ffd5b803567ffffffffffffffff8111156100d8575f5ffd5b8560208284010111156100e9575f5ffd5b6020919091019590945092505050565b60408152826040820152828460608301375f606084830101525f6060601f19601f860116830101905082602083015294935050505056fea26469706673582212208deb6f77ffa87c62b35aba7cc8134d3d9c1995b38ec051b371b1ae8bbd57309564736f6c634300081c0033",
+  "compiler": {
+    "name": "solc",
+    "version": "0.8.28+commit.7893614a"
+  }
+}

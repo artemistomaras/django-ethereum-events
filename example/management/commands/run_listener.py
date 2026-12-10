@@ -4,7 +4,9 @@ from django_ethereum_events.tasks import event_listener
 
 
 class Command(BaseCommand):
+    help = "Run the Ethereum event listener task once."
+
     def handle(self, *args, **options):
-        print('Running listener...')
+        self.stdout.write("Running listener...")
         event_listener()
-        print('Listener terminated...')
+        self.stdout.write("Listener terminated...")

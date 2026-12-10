@@ -1,23 +1,27 @@
 # Python
 *.py[cd]
-__pycache__
+__pycache__/
+.venv/
 
-# Testing tools
-/.tox
+# Testing & linting tools
+/.tox/
 /.coverage*
 !/.coveragerc
+htmlcov/
+.pytest_cache/
+.ruff_cache/
 
 # Packaging
-/dist
-/build
-*.egg-info
+dist/
+/build/
+*.egg-info/
 
 # Utility
 *.sqlite3
 /makemigrations.py
-/.idea
-/.vscode
-/.settings
+/.idea/
+/.vscode/
+/.settings/
 
 # Temporary
 *~
@@ -27,11 +31,6 @@ __pycache__
 
 .project
 .pydevproject
-.coverage
-.coveragerc
 
 # Example
-example/contracts/chain
-example/contracts/node_modules
-example/contracts/build
 example/db.sqlite3
