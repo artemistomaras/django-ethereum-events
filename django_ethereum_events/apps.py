@@ -2,9 +2,10 @@ from django.apps import AppConfig
 
 
 class EthereumEventsConfig(AppConfig):
-    name = 'django_ethereum_events'
+    default_auto_field = "django.db.models.AutoField"
+    name = "django_ethereum_events"
 
-    def ready(self):
+    def ready(self) -> None:
         super().ready()
 
-        import django_ethereum_events.signals  # noqa
+        import django_ethereum_events.signals  # noqa: F401

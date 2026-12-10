@@ -1,30 +1,38 @@
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any
+
 from django.core.management import BaseCommand
 
 from django_ethereum_events.models import Daemon
 
+if TYPE_CHECKING:
+    from django.core.management.base import CommandParser
+
 
 class Command(BaseCommand):
-    help = 'Resets the internal ethereum block number counter.'
+    help = "Resets the internal ethereum block number counter."
 
-    def add_arguments(self, parser):
+    def add_arguments(self, parser: CommandParser) -> None:
         parser.add_argument(
-            '-b',
-            '--block',
-            nargs='?',
+            "-b",
+            "--block",
+            nargs="?",
+            const=0,
             type=int,
-            action='store',
-            dest='block',
+            action="store",
+            dest="block",
             default=0,
-            help='Block number to reset the counter to'
+            help="Block number to reset the counter to",
         )
 
-    def handle(self, *args, **options):
-        block_number = options['block']
-        d = Daemon.get_solo()
-        d.block_number = block_number
-        d.last_error_block_number = 0
-        d.save()
+    def handle(self, *args: Any, **options: Any) -> None:
+        block_number = options["block"]
+        daemon = Daemon.get_solo()
+        daemon.block_number = block_number
+        daemon.last_error_block_number = 0
+        daemon.save()
 
-        self.stdout.write(self.style.SUCCESS(
-            'Internal block number counter reset to {0}.'.format(block_number)
-        ))
+        self.stdout.write(
+            self.style.SUCCESS(f"Internal block number counter reset to {block_number}.")
+        )

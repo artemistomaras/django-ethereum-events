@@ -1,0 +1,117 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "django-ethereum-events"
+version = "5.0.0"
+description = "Django Ethereum Events"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [
+    { name = "Artemios Tomaras", email = "artemistomaras@gmail.com" },
+]
+keywords = ["django", "ethereum", "web3", "blockchain", "events"]
+classifiers = [
+    "Environment :: Web Environment",
+    "Framework :: Django",
+    "Framework :: Django :: 5.2",
+    "Framework :: Django :: 6.0",
+    "Framework :: Django :: 6.1",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Internet :: WWW/HTTP",
+    "Topic :: Internet :: WWW/HTTP :: Dynamic Content",
+    "Typing :: Typed",
+]
+dependencies = [
+    "Django>=5.2",
+    "celery>=5.5",
+    "django-solo>=2.6",
+    "web3>=7.0,<9",
+    "eth-utils>=5.0",
+    "hexbytes>=1.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/artemistomaras/django-ethereum-events"
+Repository = "https://github.com/artemistomaras/django-ethereum-events"
+Issues = "https://github.com/artemistomaras/django-ethereum-events/issues"
+
+[dependency-groups]
+dev = [
+    "django-stubs>=5.2",
+    "mypy>=1.14",
+    "pytest>=8.0",
+    "pytest-django>=4.11",
+    "pytest-cov>=6.0",
+    "ruff>=0.9",
+    "web3[tester]>=7.0,<9",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["django_ethereum_events"]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+extend-exclude = ["example"]
+
+[tool.ruff.format]
+exclude = ["django_ethereum_events/migrations/*.py"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "DJ"]
+
+[tool.ruff.lint.per-file-ignores]
+"django_ethereum_events/migrations/*.py" = ["E501", "I", "UP", "DJ"]
+"django_ethereum_events/tests/contracts/*.py" = ["E501", "W191", "W293"]
+
+[tool.pytest.ini_options]
+DJANGO_SETTINGS_MODULE = "django_ethereum_events.settings.test"
+python_files = ["test_*.py"]
+testpaths = ["django_ethereum_events/tests"]
+
+[tool.coverage.run]
+branch = true
+source = ["django_ethereum_events"]
+omit = [
+    "*/migrations/*",
+    "*/tests/*",
+    "*/settings/*",
+]
+
+[tool.coverage.report]
+show_missing = true
+
+[tool.mypy]
+python_version = "3.11"
+plugins = ["mypy_django_plugin.main"]
+disallow_untyped_defs = true
+disallow_incomplete_defs = true
+check_untyped_defs = true
+no_implicit_optional = true
+warn_redundant_casts = true
+warn_unused_ignores = true
+warn_return_any = true
+warn_unused_configs = true
+strict_equality = true
+exclude = [
+    "django_ethereum_events/migrations/",
+    "django_ethereum_events/tests/",
+]
+
+[[tool.mypy.overrides]]
+module = ["celery.*"]
+ignore_missing_imports = true
+
+[tool.django-stubs]
+django_settings_module = "django_ethereum_events.settings.test"

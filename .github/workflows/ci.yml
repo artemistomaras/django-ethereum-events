@@ -1,0 +1,102 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - name: Check lockfile
+        run: uv lock --check
+      - name: Check lint
+        run: uv run --locked --group dev ruff check .
+      - name: Check formatting
+        run: uv run --locked --group dev ruff format --check .
+
+  typecheck:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - name: Run mypy
+        run: uv run --locked --group dev mypy django_ethereum_events
+
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - python: "3.11"
+            django: "Django~=5.2.0"
+          - python: "3.12"
+            django: "Django~=5.2.0"
+          - python: "3.12"
+            django: "Django~=5.2.0"
+            web3: "web3>=7.0,<8"
+          - python: "3.12"
+            django: "Django~=6.0.0"
+          - python: "3.12"
+            locked: true
+          - python: "3.13"
+            django: "Django~=6.1.0"
+          - python: "3.14"
+            django: "Django~=5.2.0"
+          - python: "3.14"
+            django: "Django~=6.1.0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Run tests with coverage
+        env:
+          DJANGO_SPEC: ${{ matrix.django }}
+          WEB3_SPEC: ${{ matrix.web3 }}
+          USE_LOCKED: ${{ matrix.locked }}
+        run: |
+          if [ "$USE_LOCKED" = "true" ]; then
+            args=(--locked --python "${{ matrix.python }}" --group dev)
+          else
+            args=(--isolated --python "${{ matrix.python }}" --group dev --with "$DJANGO_SPEC")
+            if [ -n "$WEB3_SPEC" ]; then
+              args+=(--with "$WEB3_SPEC")
+            fi
+          fi
+          uv run "${args[@]}" pytest --cov=django_ethereum_events
+      - name: Check migrations
+        env:
+          DJANGO_SETTINGS_MODULE: django_ethereum_events.settings.test
+          DJANGO_SPEC: ${{ matrix.django }}
+          WEB3_SPEC: ${{ matrix.web3 }}
+          USE_LOCKED: ${{ matrix.locked }}
+        run: |
+          if [ "$USE_LOCKED" = "true" ]; then
+            args=(--locked --python "${{ matrix.python }}" --group dev)
+          else
+            args=(--isolated --python "${{ matrix.python }}" --group dev --with "$DJANGO_SPEC")
+            if [ -n "$WEB3_SPEC" ]; then
+              args+=(--with "$WEB3_SPEC")
+            fi
+          fi
+          uv run "${args[@]}" python -m django makemigrations --check --dry-run
+
+  ci:
+    runs-on: ubuntu-latest
+    if: always()
+    needs: [lint, typecheck, test]
+    steps:
+      - name: Verify required jobs passed
+        run: |
+          if [ "${{ needs.lint.result }}" != "success" ] || [ "${{ needs.typecheck.result }}" != "success" ] || [ "${{ needs.test.result }}" != "success" ]; then
+            echo "lint=${{ needs.lint.result }}, typecheck=${{ needs.typecheck.result }}, test=${{ needs.test.result }}"
+            exit 1
+          fi

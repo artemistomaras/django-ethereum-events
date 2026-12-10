@@ -1,14 +1,13 @@
-from abc import ABCMeta, abstractmethod
+from __future__ import annotations
 
-try:
-    # Django 1.11.x - 2.x
-    from django.utils.six import with_metaclass
-except ImportError:
-    # Django 3.x
-    from six import with_metaclass
+from abc import ABC, abstractmethod
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from web3.types import EventData
 
 
-class AbstractEventReceiver(with_metaclass(ABCMeta)):
+class AbstractEventReceiver(ABC):
     """Abstract EventReceiver class.
 
     For every Event that is monitored, an Event handler that inherits
@@ -16,5 +15,5 @@ class AbstractEventReceiver(with_metaclass(ABCMeta)):
     """
 
     @abstractmethod
-    def save(self, decoded_event):
+    def save(self, decoded_event: EventData) -> Any:
         pass
