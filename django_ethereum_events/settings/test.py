@@ -1,34 +1,31 @@
-import json
-from os import pardir, path
+from pathlib import Path
 
-# Build paths inside the project like this: os.path.join(BASE_DIR, ...)
-BASE_DIR = path.dirname(path.dirname(
-    path.abspath(path.join(__file__, pardir))
-))
+BASE_DIR = Path(__file__).resolve().parent.parent.parent
 
-# SECURITY WARNING: keep the secret key used in production secret!
-SECRET_KEY = 'wm82)$7ay(ya#g788(4s#hq1w2cynlt$+2ay_noapdj-#6h7xl'
+SECRET_KEY = "test-secret-key-not-for-production"  # noqa: S105
 
-# SECURITY WARNING: don't run with debug turned on in production!
 DEBUG = True
 
 INSTALLED_APPS = (
-    'django_ethereum_events',
-    'solo'
+    "django_ethereum_events",
+    "solo",
 )
 
 CACHES = {
-    'default': {
-        'BACKEND': 'django.core.cache.backends.locmem.LocMemCache',
+    "default": {
+        "BACKEND": "django.core.cache.backends.locmem.LocMemCache",
     }
 }
 
 DATABASES = {
-    'default': {
-        'ENGINE': 'django.db.backends.sqlite3',
-        'NAME': path.join(BASE_DIR, 'db.sqlite3'),
+    "default": {
+        "ENGINE": "django.db.backends.sqlite3",
+        "NAME": ":memory:",
     }
 }
 
-CELERY_ALWAYS_EAGER = True
+DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 
+CELERY_TASK_ALWAYS_EAGER = True
+
+ETHEREUM_NODE_URI = "http://localhost:8545"

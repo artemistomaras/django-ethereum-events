@@ -1,111 +1,113 @@
-import itertools
 import json
 import logging
 
 from django.conf import settings
 from django.core.cache import cache
 from django.utils.module_loading import import_string
+from web3 import Web3
 
 from .decoder import Decoder
 from .exceptions import UnknownBlock
 from .models import CACHE_UPDATE_KEY, Daemon, FailedEventLog
-from .utils import HexJsonEncoder, refresh_cache_update_value
+from .utils import HexJsonEncoder, refresh_cache_update_value, to_0x_hex
 from .web3_service import Web3Service
 
 logger = logging.getLogger(__name__)
+
+VALID_LOGS_MODES = {"get_logs", "blocks"}
+VALID_FINALITY_TAGS = {"finalized", "safe", "latest"}
 
 
 class EventListener:
     """Event Listener class."""
 
-    def __init__(self, *args, **kwargs):
-        super(EventListener, self).__init__()
+    def __init__(self, rpc_provider=None):
         self.daemon = Daemon.get_solo()
-        self.decoder = Decoder(block_number=self.daemon.block_number + 1)
-        self.web3 = Web3Service(*args, **kwargs).web3
+        self.web3 = Web3Service(rpc_provider=rpc_provider).web3
+        self.decoder = Decoder(block_number=self.daemon.block_number + 1, web3=self.web3)
+
+    def _get_head_block(self):
+        finality_tag = getattr(settings, "ETHEREUM_LOGS_FINALITY_TAG", None)
+        if finality_tag is not None:
+            if finality_tag not in VALID_FINALITY_TAGS:
+                raise ValueError(
+                    f"Invalid ETHEREUM_LOGS_FINALITY_TAG: {finality_tag!r}. "
+                    f"Expected one of {sorted(VALID_FINALITY_TAGS)} or None."
+                )
+            head = self.web3.eth.get_block(finality_tag)["number"]
+        else:
+            head = self.web3.eth.block_number
+
+        stay_behind = getattr(settings, "ETHEREUM_LOGS_STAY_BEHIND_BLOCKS", 0)
+        if stay_behind < 0:
+            raise ValueError("ETHEREUM_LOGS_STAY_BEHIND_BLOCKS must be >= 0.")
+
+        return max(0, head - stay_behind)
 
     def _get_block_range(self):
-        current = self.web3.eth.blockNumber
+        current = self._get_head_block()
         step = getattr(settings, "ETHEREUM_LOGS_BATCH_SIZE", 10000)
+        if step < 1:
+            raise ValueError("ETHEREUM_LOGS_BATCH_SIZE must be >= 1.")
+
         if self.daemon.block_number < current:
             start = self.daemon.block_number + 1
-            return start, min(current, start + step)
+            return start, min(current, start + step - 1)
 
         return None, None
 
     def get_pending_blocks(self):
-        """
-        Retrieve the blocks that have not been processed.
+        """Retrieve the blocks that have not been processed.
 
         Returns:
-            An iterable of (from, to) tuples, containing
-            the unprocessed block numbers.
-
+            list[int]: the unprocessed block numbers in the current batch.
         """
         start, end = self._get_block_range()
         if start is None:
             return []
-        else:
-            return list(range(start, end + 1))
+        return list(range(start, end + 1))
 
     def update_block_number(self, block_number):
-        """Updates the internal block_number counter."""
+        """Update the internal block_number counter."""
         self.daemon.block_number = block_number
         self.daemon.save()
 
     def get_block_logs(self, block_number):
-        """Retrieves the relevant log entries from the given block.
+        """Retrieve the relevant log entries from the given block.
 
         Args:
-            block_number (int): The block number of the block to process.
+            block_number (int): the block number of the block to process.
+
         Returns:
-            The list of relevant log entries.
-
+            list: the list of relevant log entries.
         """
-        block = self.web3.eth.getBlock(block_number)
+        block = self.web3.eth.get_block(block_number)
         relevant_logs = []
-        if block and block.get('hash'):
-            for tx in block['transactions']:
-                receipt = self.web3.eth.getTransactionReceipt(tx)
-
+        if block and block.get("hash"):
+            for tx in block["transactions"]:
+                receipt = self.web3.eth.get_transaction_receipt(tx)
                 if receipt is None:
                     continue
 
-                for log in receipt.get('logs', []):
-                    address = log['address']
-                    topic = log['topics'][0].hex()
+                for log in receipt.get("logs", []):
+                    if log.get("removed", False) or not log.get("topics"):
+                        continue
+                    address = Web3.to_checksum_address(log["address"])
+                    topic = to_0x_hex(log["topics"][0])
                     if (address, topic) in self.decoder.monitored_events:
                         relevant_logs.append(log)
             return relevant_logs
-        else:
-            raise UnknownBlock
-
-    def get_logs(self, from_block, to_block):
-        """
-        Retrieves the relevant log entries from the given block range.
-
-        Args:
-            from_block (int): The first block number.
-            to_block (int): The last block number.
-
-        Returns:
-            The list of relevant log entries.
-
-        """
-        logs = itertools.chain.from_iterable(
-            self.get_block_logs(n) for n in range(from_block, to_block + 1))
-        return list(logs)
+        raise UnknownBlock
 
     def save_events(self, decoded_logs):
-        """
-        Fires the appropriate event receivers for every given log.
+        """Fire the appropriate event receivers for every given log.
 
         Args:
-            decoded_logs (:obj:`list` of :obj:`dict`): The decoded logs.
-
+            decoded_logs (list): list of ((address, topic), decoded_log) tuples.
         """
         for (address, topic), decoded_log in decoded_logs:
-            event_receiver = self.decoder.monitored_events[(address, topic)].event_receiver
+            monitored_event = self.decoder.monitored_events[(address, topic)]
+            event_receiver = monitored_event.event_receiver
 
             try:
                 event_receiver_cls = import_string(event_receiver)
@@ -113,26 +115,29 @@ class EventListener:
             except Exception:
                 # Save the event information that caused the exception
                 failed_event = FailedEventLog.objects.create(
-                    event=decoded_log.event,
-                    transaction_hash=decoded_log.transactionHash.hex(),
-                    transaction_index=decoded_log.transactionIndex,
-                    block_hash=decoded_log.blockHash.hex(),
-                    block_number=decoded_log.blockNumber,
-                    log_index=decoded_log.logIndex,
-                    address=decoded_log.address,
-                    args=json.dumps(decoded_log.args, cls=HexJsonEncoder),
-                    monitored_event=self.decoder.monitored_events[(address, topic)]
+                    event=decoded_log["event"],
+                    transaction_hash=to_0x_hex(decoded_log["transactionHash"]),
+                    transaction_index=decoded_log["transactionIndex"],
+                    block_hash=to_0x_hex(decoded_log["blockHash"]),
+                    block_number=decoded_log["blockNumber"],
+                    log_index=decoded_log["logIndex"],
+                    address=Web3.to_checksum_address(decoded_log["address"]),
+                    args=json.dumps(decoded_log["args"], cls=HexJsonEncoder),
+                    monitored_event=monitored_event,
                 )
 
-                logger.error('Exception while calling {0}. FailedEventLog entry with id {1} created.'.format(
-                    event_receiver, failed_event.pk), exc_info=True)
+                logger.error(
+                    "Exception while calling %s. FailedEventLog entry with id %s created.",
+                    event_receiver,
+                    failed_event.pk,
+                    exc_info=True,
+                )
 
     def check_for_state_updates(self, block_number):
-        """If a MonitoredEvent has been added, updated, deleted, the decoder state is updated.
+        """Refresh decoder state if a MonitoredEvent was added, updated, or deleted.
 
         Args:
-            block_number: current working block
-
+            block_number (int): current working block
         """
         update_required = cache.get(CACHE_UPDATE_KEY, False)
         if update_required:
@@ -140,27 +145,39 @@ class EventListener:
             refresh_cache_update_value(update_required=False)
 
     def execute(self):
-        """Program loop, does all the underlying work."""
-        if getattr(settings, "ETHEREUM_LOGS_FILTER_AVAILABLE", False):
-            self._execute_using_filters()
-        else:
+        """Program loop, dispatches to the configured log retrieval mode."""
+        mode = getattr(settings, "ETHEREUM_LOGS_MODE", "get_logs")
+        if mode == "get_logs":
+            self._execute_using_get_logs()
+        elif mode == "blocks":
             self._execute_iterating_all_blocks()
+        else:
+            raise ValueError(
+                f"Invalid ETHEREUM_LOGS_MODE: {mode!r}. Expected one of {sorted(VALID_LOGS_MODES)}."
+            )
 
-    def _execute_using_filters(self):
-        """Uses filters to fetch required logs"""
+    def _execute_using_get_logs(self):
+        """Use stateless `eth_getLogs` calls to fetch required logs."""
         start, end = self._get_block_range()
         if start is None:
             return
+
+        self.check_for_state_updates(start)
         all_logs = []
 
-        for (address, topic) in self.decoder.monitored_events.keys():
-            log_filter = self.web3.eth.filter({
-                "topics": [topic],
-                "address": address,
-                "fromBlock": start,
-                "toBlock": end,
-            })
-            all_logs.extend(log_filter.get_all_entries())
+        for address, topic in self.decoder.monitored_events:
+            logs = self.web3.eth.get_logs(
+                {
+                    "fromBlock": start,
+                    "toBlock": end,
+                    "address": address,
+                    "topics": [topic],
+                }
+            )
+            for log in logs:
+                if log.get("removed", False) or not log.get("topics"):
+                    continue
+                all_logs.append(log)
 
         all_logs.sort(key=lambda log: (log["blockNumber"], log["logIndex"]))
         decoded_logs = self.decoder.decode_logs(all_logs)
@@ -168,7 +185,7 @@ class EventListener:
         self.update_block_number(end)
 
     def _execute_iterating_all_blocks(self):
-        """Executes iterating thru all blocks and txs"""
+        """Execute by iterating through all pending blocks and their transaction receipts."""
         pending_blocks = self.get_pending_blocks()
         for block in pending_blocks:
             self.check_for_state_updates(block)

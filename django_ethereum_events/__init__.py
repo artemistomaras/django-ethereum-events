@@ -1,1 +1,1 @@
-default_app_config = 'django_ethereum_events.apps.EthereumEventsConfig'
+__version__ = "5.0.0"
