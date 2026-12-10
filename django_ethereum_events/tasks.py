@@ -1,6 +1,10 @@
+from __future__ import annotations
+
 import logging
 import uuid
+from collections.abc import Iterator
 from contextlib import contextmanager
+from typing import TYPE_CHECKING
 
 from celery import shared_task
 from django.conf import settings
@@ -8,12 +12,15 @@ from django.core.cache import cache
 
 from .event_listener import EventListener
 
-LOCK_KEY = "_django_ethereum_events_cache_lock"
+if TYPE_CHECKING:
+    from web3.providers import BaseProvider
+
+LOCK_KEY: str = "_django_ethereum_events_cache_lock"
 logger = logging.getLogger(__name__)
 
 
 @contextmanager
-def cache_lock(lock_id, timeout=None):
+def cache_lock(lock_id: str, timeout: int | None = None) -> Iterator[bool]:
     """Cache-based locking mechanism.
 
     Cache backends `memcached` and `redis` are recommended.
@@ -31,7 +38,7 @@ def cache_lock(lock_id, timeout=None):
 
 
 @shared_task
-def event_listener(rpc_provider=None):
+def event_listener(rpc_provider: BaseProvider | None = None) -> None:
     """Celery task that traverses the blockchain looking for event logs.
 
     This task should be run periodically via celery beat to monitor for
