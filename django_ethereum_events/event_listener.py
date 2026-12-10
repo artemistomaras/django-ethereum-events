@@ -1,3 +1,4 @@
+import itertools
 import json
 import logging
 
@@ -5,6 +6,7 @@ from django.conf import settings
 from django.core.cache import cache
 from django.utils.module_loading import import_string
 from web3 import Web3
+from web3.exceptions import TransactionNotFound
 
 from .decoder import Decoder
 from .exceptions import UnknownBlock
@@ -46,7 +48,7 @@ class EventListener:
 
     def _get_block_range(self):
         current = self._get_head_block()
-        step = getattr(settings, "ETHEREUM_LOGS_BATCH_SIZE", 10000)
+        step = getattr(settings, "ETHEREUM_LOGS_BATCH_SIZE", 1000)
         if step < 1:
             raise ValueError("ETHEREUM_LOGS_BATCH_SIZE must be >= 1.")
 
@@ -85,8 +87,14 @@ class EventListener:
         relevant_logs = []
         if block and block.get("hash"):
             for tx in block["transactions"]:
-                receipt = self.web3.eth.get_transaction_receipt(tx)
-                if receipt is None:
+                try:
+                    receipt = self.web3.eth.get_transaction_receipt(tx)
+                except TransactionNotFound:
+                    logger.warning(
+                        "Transaction receipt not found for tx %s in block %s; skipping.",
+                        to_0x_hex(tx),
+                        block_number,
+                    )
                     continue
 
                 for log in receipt.get("logs", []):
@@ -156,33 +164,79 @@ class EventListener:
                 f"Invalid ETHEREUM_LOGS_MODE: {mode!r}. Expected one of {sorted(VALID_LOGS_MODES)}."
             )
 
+    def _fetch_logs_for_range(self, sub_start, sub_end, addresses, topics):
+        """Fetch raw logs for a block range using a single batched `eth_getLogs` call."""
+        return self.web3.eth.get_logs(
+            {
+                "fromBlock": sub_start,
+                "toBlock": sub_end,
+                "address": addresses,
+                "topics": [topics],
+            }
+        )
+
+    def _process_sub_range_logs(self, logs, sub_end):
+        """Filter, sort, decode, save, and checkpoint logs for a completed sub-range."""
+        relevant_logs = []
+        for log in logs:
+            if log.get("removed", False) or not log.get("topics"):
+                continue
+            address = Web3.to_checksum_address(log["address"])
+            topic = to_0x_hex(log["topics"][0])
+            if (address, topic) in self.decoder.monitored_events:
+                relevant_logs.append(log)
+
+        relevant_logs.sort(key=lambda log: (log["blockNumber"], log["logIndex"]))
+
+        for block_number, block_logs in itertools.groupby(
+            relevant_logs, key=lambda log: log["blockNumber"]
+        ):
+            decoded_logs = self.decoder.decode_logs(list(block_logs))
+            self.save_events(decoded_logs)
+            self.update_block_number(block_number)
+
+        if self.daemon.block_number < sub_end:
+            self.update_block_number(sub_end)
+
     def _execute_using_get_logs(self):
-        """Use stateless `eth_getLogs` calls to fetch required logs."""
+        """Use stateless `eth_getLogs` calls with adaptive range halving."""
         start, end = self._get_block_range()
         if start is None:
             return
 
         self.check_for_state_updates(start)
-        all_logs = []
+        if not self.decoder.monitored_events:
+            self.update_block_number(end)
+            return
 
-        for address, topic in self.decoder.monitored_events:
-            logs = self.web3.eth.get_logs(
-                {
-                    "fromBlock": start,
-                    "toBlock": end,
-                    "address": address,
-                    "topics": [topic],
-                }
-            )
-            for log in logs:
-                if log.get("removed", False) or not log.get("topics"):
-                    continue
-                all_logs.append(log)
+        addresses = sorted({address for address, _ in self.decoder.monitored_events})
+        topics = sorted({topic for _, topic in self.decoder.monitored_events})
 
-        all_logs.sort(key=lambda log: (log["blockNumber"], log["logIndex"]))
-        decoded_logs = self.decoder.decode_logs(all_logs)
-        self.save_events(decoded_logs)
-        self.update_block_number(end)
+        pending_ranges = [(start, end)]
+        while pending_ranges:
+            sub_start, sub_end = pending_ranges.pop()
+            try:
+                logs = self._fetch_logs_for_range(sub_start, sub_end, addresses, topics)
+            except Exception:
+                if sub_start >= sub_end:
+                    raise
+                mid = (sub_start + sub_end) // 2
+                logger.warning(
+                    "eth_getLogs failed for block range [%s, %s]; "
+                    "splitting into [%s, %s] and [%s, %s].",
+                    sub_start,
+                    sub_end,
+                    sub_start,
+                    mid,
+                    mid + 1,
+                    sub_end,
+                    exc_info=True,
+                )
+                pending_ranges.append((mid + 1, sub_end))
+                pending_ranges.append((sub_start, mid))
+                continue
+
+            self._process_sub_range_logs(logs, sub_end)
 
     def _execute_iterating_all_blocks(self):
         """Execute by iterating through all pending blocks and their transaction receipts."""

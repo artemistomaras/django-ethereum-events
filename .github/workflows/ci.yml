@@ -14,10 +14,12 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - name: Check lockfile
+        run: uv lock --check
       - name: Check lint
-        run: uv run --isolated --group dev ruff check .
+        run: uv run --locked --group dev ruff check .
       - name: Check formatting
-        run: uv run --isolated --group dev ruff format --check .
+        run: uv run --locked --group dev ruff format --check .
 
   test:
     runs-on: ubuntu-latest
@@ -35,7 +37,7 @@ jobs:
           - python: "3.12"
             django: "Django~=6.0.0"
           - python: "3.12"
-            django: "Django~=6.1.0"
+            locked: true
           - python: "3.13"
             django: "Django~=6.1.0"
           - python: "3.14"
@@ -51,10 +53,15 @@ jobs:
         env:
           DJANGO_SPEC: ${{ matrix.django }}
           WEB3_SPEC: ${{ matrix.web3 }}
+          USE_LOCKED: ${{ matrix.locked }}
         run: |
-          args=(--isolated --python "${{ matrix.python }}" --group dev --with "$DJANGO_SPEC")
-          if [ -n "$WEB3_SPEC" ]; then
-            args+=(--with "$WEB3_SPEC")
+          if [ "$USE_LOCKED" = "true" ]; then
+            args=(--locked --python "${{ matrix.python }}" --group dev)
+          else
+            args=(--isolated --python "${{ matrix.python }}" --group dev --with "$DJANGO_SPEC")
+            if [ -n "$WEB3_SPEC" ]; then
+              args+=(--with "$WEB3_SPEC")
+            fi
           fi
           uv run "${args[@]}" pytest --cov=django_ethereum_events
       - name: Check migrations
@@ -62,10 +69,15 @@ jobs:
           DJANGO_SETTINGS_MODULE: django_ethereum_events.settings.test
           DJANGO_SPEC: ${{ matrix.django }}
           WEB3_SPEC: ${{ matrix.web3 }}
+          USE_LOCKED: ${{ matrix.locked }}
         run: |
-          args=(--isolated --python "${{ matrix.python }}" --group dev --with "$DJANGO_SPEC")
-          if [ -n "$WEB3_SPEC" ]; then
-            args+=(--with "$WEB3_SPEC")
+          if [ "$USE_LOCKED" = "true" ]; then
+            args=(--locked --python "${{ matrix.python }}" --group dev)
+          else
+            args=(--isolated --python "${{ matrix.python }}" --group dev --with "$DJANGO_SPEC")
+            if [ -n "$WEB3_SPEC" ]; then
+              args+=(--with "$WEB3_SPEC")
+            fi
           fi
           uv run "${args[@]}" python -m django makemigrations --check --dry-run
 
