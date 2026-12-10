@@ -1,4 +1,10 @@
+from __future__ import annotations
+
 from abc import ABC, abstractmethod
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from web3.types import EventData
 
 
 class AbstractEventReceiver(ABC):
@@ -9,5 +15,5 @@ class AbstractEventReceiver(ABC):
     """
 
     @abstractmethod
-    def save(self, decoded_event):
+    def save(self, decoded_event: EventData) -> Any:
         pass

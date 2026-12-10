@@ -1,11 +1,18 @@
+from __future__ import annotations
+
 import json
+from collections.abc import Mapping, Sequence
+from typing import TYPE_CHECKING, Any, cast
 
 from django.core.validators import MinLengthValidator
 from django.db import models
 from django.utils.translation import gettext_lazy as _
 from solo.models import SingletonModel
 
-CACHE_UPDATE_KEY = "_django_ethereum_events_update_required"
+if TYPE_CHECKING:
+    from eth_typing import ABIEvent
+
+CACHE_UPDATE_KEY: str = "_django_ethereum_events_update_required"
 
 
 class Daemon(SingletonModel):
@@ -17,11 +24,16 @@ class Daemon(SingletonModel):
     modified = models.DateTimeField(auto_now=True)
 
 
-class EventManager(models.Manager):
+class EventManager(models.Manager["MonitoredEvent"]):
     """Model manager for MonitoredEvent model."""
 
     @staticmethod
-    def register_event(event_name, contract_address, contract_abi, event_receiver):
+    def register_event(
+        event_name: str,
+        contract_address: str,
+        contract_abi: str | Sequence[Mapping[str, Any]],
+        event_receiver: str,
+    ) -> MonitoredEvent:
         """Helper function that creates a new MonitoredEvent.
 
         Args:
@@ -69,6 +81,9 @@ class MonitoredEvent(models.Model):
 
     objects = EventManager()
 
+    _event_abi_raw: str | None
+    _event_abi_parsed: ABIEvent
+
     class Meta:
         verbose_name = _("Monitored Event")
         verbose_name_plural = _("Monitored Events")
@@ -79,13 +94,13 @@ class MonitoredEvent(models.Model):
             ),
         ]
 
-    def __str__(self):
+    def __str__(self) -> str:
         return f"{self.name} at {self.contract_address}"
 
     @property
-    def event_abi_parsed(self):
+    def event_abi_parsed(self) -> ABIEvent:
         if getattr(self, "_event_abi_raw", None) != self.event_abi:
-            self._event_abi_parsed = json.loads(self.event_abi)
+            self._event_abi_parsed = cast("ABIEvent", json.loads(self.event_abi))
             self._event_abi_raw = self.event_abi
         return self._event_abi_parsed
 
@@ -116,5 +131,5 @@ class FailedEventLog(models.Model):
         verbose_name = _("Failed to process Event")
         verbose_name_plural = _("Failed to process Events")
 
-    def __str__(self):
+    def __str__(self) -> str:
         return self.event

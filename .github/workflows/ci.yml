@@ -21,6 +21,14 @@ jobs:
       - name: Check formatting
         run: uv run --locked --group dev ruff format --check .
 
+  typecheck:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - name: Run mypy
+        run: uv run --locked --group dev mypy django_ethereum_events
+
   test:
     runs-on: ubuntu-latest
     strategy:
@@ -84,11 +92,11 @@ jobs:
   ci:
     runs-on: ubuntu-latest
     if: always()
-    needs: [lint, test]
+    needs: [lint, typecheck, test]
     steps:
       - name: Verify required jobs passed
         run: |
-          if [ "${{ needs.lint.result }}" != "success" ] || [ "${{ needs.test.result }}" != "success" ]; then
-            echo "lint=${{ needs.lint.result }}, test=${{ needs.test.result }}"
+          if [ "${{ needs.lint.result }}" != "success" ] || [ "${{ needs.typecheck.result }}" != "success" ] || [ "${{ needs.test.result }}" != "success" ]; then
+            echo "lint=${{ needs.lint.result }}, typecheck=${{ needs.typecheck.result }}, test=${{ needs.test.result }}"
             exit 1
           fi
